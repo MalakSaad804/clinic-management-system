@@ -1,11 +1,15 @@
+
+const mongoose = require('mongoose');
 const { Visit, Doctor, Patient } = require('../models');
 const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
 const { getPagination, pageMeta } = require('../utils/pagination');
 const { recordAudit } = require('../utils/audit');
+
 const {
   isWithinWorkingHours,
   clinicTimeToDate,
+  clinicParts,
   toMinutes,
   MIN,
 } = require('../utils/time');
@@ -83,14 +87,35 @@ function assertCanModify(user, visit) {
 // FIND VISIT
 // ==========================================
 
-async function findVisitOrFail(id) {
-  const visit = await Visit.findById(id);
+async function findVisitOrFail(id, session = null) {
+  const visit = await Visit.findById(id).session(session);
 
   if (!visit) {
     throw new AppError('Visit not found', 404);
   }
 
   return visit;
+}
+
+// ==========================================
+// DOCTOR BOOKING LOCK
+// ==========================================
+
+async function lockDoctor(doctorId, session) {
+  const result = await Doctor.updateOne(
+    { _id: doctorId },
+    { $inc: { bookingVersion: 1 } },
+    {
+      session,
+      timestamps: false,
+    }
+  );
+
+  if (result.matchedCount !== 1) {
+    throw new AppError('Doctor not found', 404);
+  }
+
+  return Doctor.findById(doctorId).session(session);
 }
 
 // ==========================================
@@ -101,20 +126,28 @@ async function assertSlotBookable(
   doctor,
   start,
   durationMinutes,
-  ignoreVisitId
+  ignoreVisitId = null,
+  session = null,
+  validateSchedule = true
 ) {
-  if (start <= new Date()) {
-    throw new AppError(
-      'Visit time must be in the future',
-      400
-    );
-  }
+  if (validateSchedule) {
+    if (start <= new Date()) {
+      throw new AppError(
+        'Visit time must be in the future',
+        400
+      );
+    }
 
-  if (!isWithinWorkingHours(doctor, start, durationMinutes)) {
-    throw new AppError(
-      "This time is outside the doctor's working days/hours",
-      400
-    );
+    if (!isWithinWorkingHours(
+      doctor,
+      start,
+      durationMinutes
+    )) {
+      throw new AppError(
+        "This time is outside the doctor's working days/hours",
+        400
+      );
+    }
   }
 
   const end = new Date(
@@ -132,10 +165,44 @@ async function assertSlotBookable(
     filter._id = { $ne: ignoreVisitId };
   }
 
-  if (await Visit.exists(filter)) {
+  const existing = await Visit.exists(filter)
+    .session(session);
+
+  if (existing) {
     throw new AppError(
       'This time slot is already booked',
       409
+    );
+  }
+}
+
+// ==========================================
+// VALIDATE PATIENT SLOT ALIGNMENT
+// ==========================================
+
+function assertPatientSlotAlignment(doctor, start) {
+  const parts = clinicParts(start);
+
+  const startMinutes =
+    parts.hour * 60 + parts.minute;
+
+  const workingStart = toMinutes(
+    doctor.workingHours.start
+  );
+
+  const difference = startMinutes - workingStart;
+
+  if (
+    !Number.isInteger(doctor.slotMinutes) ||
+    doctor.slotMinutes <= 0 ||
+    difference < 0 ||
+    difference % doctor.slotMinutes !== 0 ||
+    start.getUTCSeconds() !== 0 ||
+    start.getUTCMilliseconds() !== 0
+  ) {
+    throw new AppError(
+      'Please select a valid available appointment slot',
+      400
     );
   }
 }
@@ -159,7 +226,7 @@ exports.create = asyncHandler(async (req, res) => {
 
   if (
     user.role === 'doctor' &&
-    doctorId !== String(user.doctor)
+    String(doctorId) !== String(user.doctor)
   ) {
     throw new AppError(
       'Doctors can only schedule their own visits',
@@ -167,39 +234,56 @@ exports.create = asyncHandler(async (req, res) => {
     );
   }
 
-  const [doctor, patient] = await Promise.all([
-    Doctor.findById(doctorId),
-    Patient.findById(req.body.patient),
-  ]);
+  let visitId;
 
-  if (!doctor || !doctor.isActive) {
-    throw new AppError(
-      'Doctor not found or inactive',
-      404
-    );
-  }
+  await mongoose.connection.transaction(
+    async (session) => {
+      const doctor = await lockDoctor(
+        doctorId,
+        session
+      );
 
-  if (!patient) {
-    throw new AppError('Patient not found', 404);
-  }
+      if (!doctor || !doctor.isActive) {
+        throw new AppError(
+          'Doctor not found or inactive',
+          404
+        );
+      }
 
-  const duration =
-    req.body.durationMinutes || doctor.slotMinutes;
+      const patient = await Patient.findById(
+        req.body.patient
+      ).session(session);
 
-  await assertSlotBookable(
-    doctor,
-    req.body.scheduledAt,
-    duration
+      if (!patient) {
+        throw new AppError('Patient not found', 404);
+      }
+
+      const duration =
+        req.body.durationMinutes ||
+        doctor.slotMinutes;
+
+      await assertSlotBookable(
+        doctor,
+        req.body.scheduledAt,
+        duration,
+        null,
+        session
+      );
+
+      const visit = new Visit({
+        ...req.body,
+        doctor: doctor._id,
+        durationMinutes: duration,
+      });
+
+      await visit.save({ session });
+
+      visitId = visit._id;
+    }
   );
 
-  const visit = await Visit.create({
-    ...req.body,
-    doctor: doctor._id,
-    durationMinutes: duration,
-  });
-
   const populated = await withPopulate(
-    Visit.findById(visit._id)
+    Visit.findById(visitId)
   );
 
   res.status(201).json({
@@ -221,7 +305,6 @@ exports.selfBook = asyncHandler(async (req, res) => {
     reason,
   } = req.body;
 
-  // Only patients can book their own appointments
   if (user.role !== 'patient') {
     throw new AppError(
       'Only patients can book their own appointments',
@@ -229,7 +312,6 @@ exports.selfBook = asyncHandler(async (req, res) => {
     );
   }
 
-  // Patient ID comes from authenticated account
   if (!user.patient) {
     throw new AppError(
       'Patient profile not found',
@@ -237,47 +319,65 @@ exports.selfBook = asyncHandler(async (req, res) => {
     );
   }
 
-  const [doctor, patient] = await Promise.all([
-    Doctor.findById(doctorId),
-    Patient.findById(user.patient),
-  ]);
+  let visitId;
 
-  if (!doctor || !doctor.isActive) {
-    throw new AppError(
-      'Doctor not found or inactive',
-      404
-    );
-  }
+  await mongoose.connection.transaction(
+    async (session) => {
+      const doctor = await lockDoctor(
+        doctorId,
+        session
+      );
 
-  if (!patient) {
-    throw new AppError(
-      'Patient profile not found',
-      404
-    );
-  }
+      if (!doctor || !doctor.isActive) {
+        throw new AppError(
+          'Doctor not found or inactive',
+          404
+        );
+      }
 
-  // Use doctor's configured appointment duration
-  const duration = doctor.slotMinutes;
+      const patient = await Patient.findById(
+        user.patient
+      ).session(session);
 
-  // Validate appointment availability
-  await assertSlotBookable(
-    doctor,
-    scheduledAt,
-    duration
+      if (!patient) {
+        throw new AppError(
+          'Patient profile not found',
+          404
+        );
+      }
+
+      const duration = doctor.slotMinutes;
+
+      assertPatientSlotAlignment(
+        doctor,
+        scheduledAt
+      );
+
+      await assertSlotBookable(
+        doctor,
+        scheduledAt,
+        duration,
+        null,
+        session
+      );
+
+      const visit = new Visit({
+        patient: patient._id,
+        doctor: doctor._id,
+        scheduledAt,
+        durationMinutes: duration,
+        reason,
+        status: 'scheduled',
+      });
+
+      await visit.save({ session });
+
+      visitId = visit._id;
+    }
   );
 
-  // Create appointment for logged-in patient
-  const visit = await Visit.create({
-    patient: patient._id,
-    doctor: doctor._id,
-    scheduledAt,
-    durationMinutes: duration,
-    reason,
-    status: 'scheduled',
-  });
-
   const populated = await withPopulate(
-    Visit.findById(visit._id)
+    Visit.findById(visitId)
   );
 
   res.status(201).json({
@@ -309,7 +409,6 @@ exports.list = asyncHandler(async (req, res) => {
     filter.status = req.query.status;
   }
 
-  // Patients can only view their own appointments
   if (user.role === 'patient') {
     if (!user.patient) {
       throw new AppError(
@@ -384,51 +483,74 @@ exports.getOne = asyncHandler(async (req, res) => {
 // ==========================================
 
 exports.update = asyncHandler(async (req, res) => {
-  const visit = await findVisitOrFail(req.params.id);
+  let visitId;
 
-  assertCanModify(req.user, visit);
-
-  const before = {
-    at: visit.scheduledAt.getTime(),
-    dur: visit.durationMinutes,
-    status: visit.status,
-  };
-
-  Object.assign(visit, req.body);
-
-  const timeChanged =
-    visit.scheduledAt.getTime() !== before.at ||
-    visit.durationMinutes !== before.dur;
-
-  const reopened =
-    before.status === 'cancelled' &&
-    visit.status === 'scheduled';
-
-  if (
-    visit.status === 'scheduled' &&
-    (timeChanged || reopened)
-  ) {
-    const doctor = await Doctor.findById(visit.doctor);
-
-    if (!doctor || !doctor.isActive) {
-      throw new AppError(
-        'Doctor not found or inactive',
-        404
+  await mongoose.connection.transaction(
+    async (session) => {
+      const visit = await findVisitOrFail(
+        req.params.id,
+        session
       );
+
+      assertCanModify(req.user, visit);
+
+      const before = {
+        at: visit.scheduledAt.getTime(),
+        dur: visit.durationMinutes,
+        status: visit.status,
+      };
+
+      Object.assign(visit, req.body);
+
+      const timeChanged =
+        visit.scheduledAt.getTime() !== before.at ||
+        visit.durationMinutes !== before.dur;
+
+      const reopened =
+        before.status === 'cancelled' &&
+        visit.status !== 'cancelled';
+
+      const requiresCheck =
+        visit.status !== 'cancelled' &&
+        (timeChanged || reopened);
+
+      if (requiresCheck) {
+        const doctor = await lockDoctor(
+          visit.doctor,
+          session
+        );
+
+        const validateSchedule =
+          visit.status === 'scheduled';
+
+        if (
+          !doctor ||
+          (validateSchedule && !doctor.isActive)
+        ) {
+          throw new AppError(
+            'Doctor not found or inactive',
+            404
+          );
+        }
+
+        await assertSlotBookable(
+          doctor,
+          visit.scheduledAt,
+          visit.durationMinutes,
+          visit._id,
+          session,
+          validateSchedule
+        );
+      }
+
+      await visit.save({ session });
+
+      visitId = visit._id;
     }
-
-    await assertSlotBookable(
-      doctor,
-      visit.scheduledAt,
-      visit.durationMinutes,
-      visit._id
-    );
-  }
-
-  await visit.save();
+  );
 
   const populated = await withPopulate(
-    Visit.findById(visit._id)
+    Visit.findById(visitId)
   );
 
   res.json({
@@ -518,7 +640,6 @@ exports.slots = asyncHandler(async (req, res) => {
       Date.UTC(fy, fm - 1, fd + i)
     );
 
-    // Skip doctor's non-working days
     if (!doctor.workingDays.includes(day.getUTCDay())) {
       continue;
     }
