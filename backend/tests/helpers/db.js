@@ -1,28 +1,78 @@
+
 const mongoose = require('mongoose');
 
 let mongod;
 
-// Uses MONGO_URI_TEST when set (CI service container); otherwise starts an in-memory MongoDB.
 async function connect() {
   let uri = process.env.MONGO_URI_TEST;
+
   if (!uri) {
-    const { MongoMemoryServer } = require('mongodb-memory-server');
-    mongod = await MongoMemoryServer.create();
+    const {
+      MongoMemoryReplSet,
+    } = require('mongodb-memory-server');
+
+    mongod = await MongoMemoryReplSet.create({
+      replSet: {
+        count: 1,
+        storageEngine: 'wiredTiger',
+      },
+    });
+
     uri = mongod.getUri('clinic_test');
   }
+
+  const database = new URL(uri).pathname.slice(1);
+
+  if (database !== 'clinic_test') {
+    throw new Error('Unsafe test database. Connection refused.');
+  }
+
   await mongoose.connect(uri);
-  await Promise.all(Object.values(mongoose.models).map((m) => m.init())); // build unique indexes
+
+  const hello = await mongoose.connection.db
+    .admin()
+    .command({ hello: 1 });
+
+  if (!hello.setName && hello.msg !== 'isdbgrid') {
+    await mongoose.disconnect();
+    throw new Error('Tests require transaction-enabled MongoDB');
+  }
+
+  await Promise.all(
+    Object.values(mongoose.models).map((m) => m.init())
+  );
 }
 
 async function clear() {
-  // native deleteMany on purpose: Audit blocks deletes through Mongoose
-  await Promise.all(Object.values(mongoose.connection.collections).map((c) => c.deleteMany({})));
+  if (mongoose.connection.readyState !== 1) return;
+
+  if (mongoose.connection.name !== 'clinic_test') {
+    throw new Error('Unsafe database cleanup refused');
+  }
+
+  await Promise.all(
+    Object.values(mongoose.connection.collections)
+      .map((c) => c.deleteMany({}))
+  );
 }
 
 async function close() {
-  if (!mongod) await mongoose.connection.dropDatabase();
-  await mongoose.disconnect();
-  if (mongod) await mongod.stop();
+  try {
+    if (
+      !mongod &&
+      mongoose.connection.readyState === 1 &&
+      mongoose.connection.name === 'clinic_test'
+    ) {
+      await mongoose.connection.dropDatabase();
+    }
+  } finally {
+    await mongoose.disconnect();
+
+    if (mongod) {
+      await mongod.stop();
+      mongod = null;
+    }
+  }
 }
 
 module.exports = { connect, clear, close };
