@@ -1,5 +1,6 @@
 const { z, objectId, isoDay, nonEmpty } = require('./common');
 
+// Admin and Doctor appointment creation
 const create = z
   .object({
     patient: objectId,
@@ -11,6 +12,16 @@ const create = z
   })
   .strict();
 
+// Patient self-appointment booking
+const selfBook = z
+  .object({
+    doctor: objectId,
+    scheduledAt: z.coerce.date(),
+    reason: z.string().trim().min(3).max(300),
+  })
+  .strict();
+
+// Update existing appointment
 const update = nonEmpty(
   z
     .object({
@@ -26,6 +37,7 @@ const update = nonEmpty(
     .strict()
 );
 
+// List appointments
 const list = z.object({
   doctor: objectId.optional(),
   patient: objectId.optional(),
@@ -36,8 +48,22 @@ const list = z.object({
   limit: z.coerce.number().int().min(1).max(500).optional(),
 });
 
+// Doctor available time slots
 const slots = z
-  .object({ doctorId: objectId, date: isoDay.optional(), from: isoDay.optional(), to: isoDay.optional() })
-  .refine((q) => q.date || (q.from && q.to), { message: 'Provide date, or from and to' });
+  .object({
+    doctorId: objectId,
+    date: isoDay.optional(),
+    from: isoDay.optional(),
+    to: isoDay.optional(),
+  })
+  .refine((q) => q.date || (q.from && q.to), {
+    message: 'Provide date, or from and to',
+  });
 
-module.exports = { create, update, list, slots };
+module.exports = {
+  create,
+  selfBook,
+  update,
+  list,
+  slots,
+};

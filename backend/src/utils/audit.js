@@ -1,12 +1,20 @@
+
 const context = require('./context');
 
-// Writes one audit entry. Never throws: a broken audit write must not
-// destroy a request that already succeeded (it is logged to the console).
-async function recordAudit({ action, entity, entityId, changedFields = [], user, userRole }) {
+async function recordAudit({
+  action,
+  entity,
+  entityId,
+  changedFields = [],
+  user,
+  userRole,
+  session,
+}) {
   try {
-    const Audit = require('../models/Audit'); // lazy require avoids circular imports
+    const Audit = require('../models/Audit');
     const ctx = context.get();
-    await Audit.create({
+
+    const entry = {
       action,
       entity,
       entityId,
@@ -16,9 +24,22 @@ async function recordAudit({ action, entity, entityId, changedFields = [], user,
       ip: ctx.ip,
       method: ctx.method,
       path: ctx.path,
-    });
+    };
+
+    if (session?.inTransaction()) {
+      await Audit.create([entry], { session });
+    } else {
+      await Audit.create(entry);
+    }
   } catch (err) {
-    console.error('[audit] failed to write audit entry:', err.message);
+    console.error(
+      '[audit] failed to write audit entry:',
+      err.message
+    );
+
+    if (session?.inTransaction()) {
+      throw err;
+    }
   }
 }
 
