@@ -6,19 +6,141 @@ const { upload } = require('../middleware/upload');
 const { z, objectId, idParams } = require('../validators/common');
 const v = require('../validators/visit');
 
+// ==========================================
+// ROLE PERMISSIONS
+// ==========================================
+
 const staff = authorize('admin', 'doctor');
-const fileParams = z.object({ id: objectId, filename: z.string().regex(/^[\w-]+\.(jpg|png|webp)$/) });
 
-router.get('/', validate({ query: v.list }), ctrl.list);
-router.get('/slots', staff, validate({ query: v.slots }), ctrl.slots); // must be before "/:id"
-router.post('/', staff, validate({ body: v.create }), ctrl.create);
-router.get('/:id', validate({ params: idParams }), ctrl.getOne);
-router.patch('/:id', staff, validate({ params: idParams, body: v.update }), ctrl.update);
-router.delete('/:id', authorize('admin'), validate({ params: idParams }), ctrl.remove);
+const allRoles = authorize(
+  'admin',
+  'doctor',
+  'patient'
+);
 
-// Role check first, THEN multer - unauthorised users can never write a file to disk.
-router.post('/:id/prescriptions', staff, validate({ params: idParams }), upload.single('prescription'), ctrl.uploadPrescription);
-router.get('/:id/prescriptions/:filename', validate({ params: fileParams }), ctrl.getPrescription);
-router.delete('/:id/prescriptions/:filename', staff, validate({ params: fileParams }), ctrl.deletePrescription);
+const patientOnly = authorize('patient');
+
+// ==========================================
+// FILE VALIDATION
+// ==========================================
+
+const fileParams = z.object({
+  id: objectId,
+  filename: z.string().regex(/^[\w-]+\.(jpg|png|webp)$/),
+});
+
+// ==========================================
+// GET APPOINTMENTS
+// ==========================================
+
+router.get(
+  '/',
+  allRoles,
+  validate({ query: v.list }),
+  ctrl.list
+);
+
+// ==========================================
+// GET DOCTOR AVAILABLE SLOTS
+// ==========================================
+
+router.get(
+  '/slots',
+  allRoles,
+  validate({ query: v.slots }),
+  ctrl.slots
+);
+
+// ==========================================
+// PATIENT SELF-APPOINTMENT BOOKING
+// ==========================================
+
+router.post(
+  '/self-book',
+  patientOnly,
+  validate({ body: v.selfBook }),
+  ctrl.selfBook
+);
+
+// ==========================================
+// ADMIN / DOCTOR CREATE APPOINTMENT
+// ==========================================
+
+router.post(
+  '/',
+  staff,
+  validate({ body: v.create }),
+  ctrl.create
+);
+
+// ==========================================
+// GET SINGLE APPOINTMENT
+// ==========================================
+
+router.get(
+  '/:id',
+  allRoles,
+  validate({ params: idParams }),
+  ctrl.getOne
+);
+
+// ==========================================
+// UPDATE APPOINTMENT
+// ==========================================
+
+router.patch(
+  '/:id',
+  staff,
+  validate({
+    params: idParams,
+    body: v.update,
+  }),
+  ctrl.update
+);
+
+// ==========================================
+// DELETE APPOINTMENT
+// ==========================================
+
+router.delete(
+  '/:id',
+  authorize('admin'),
+  validate({ params: idParams }),
+  ctrl.remove
+);
+
+// ==========================================
+// UPLOAD PRESCRIPTION
+// ==========================================
+
+router.post(
+  '/:id/prescriptions',
+  staff,
+  validate({ params: idParams }),
+  upload.single('prescription'),
+  ctrl.uploadPrescription
+);
+
+// ==========================================
+// GET PRESCRIPTION
+// ==========================================
+
+router.get(
+  '/:id/prescriptions/:filename',
+  allRoles,
+  validate({ params: fileParams }),
+  ctrl.getPrescription
+);
+
+// ==========================================
+// DELETE PRESCRIPTION
+// ==========================================
+
+router.delete(
+  '/:id/prescriptions/:filename',
+  staff,
+  validate({ params: fileParams }),
+  ctrl.deletePrescription
+);
 
 module.exports = router;
